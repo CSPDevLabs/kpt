@@ -6,12 +6,16 @@
 # Displays logs for all IPFIX pipeline components.
 #
 # Usage:
-#   ./health-check/logs.sh all
-#   ./health-check/logs.sh consumer
-#   ./health-check/logs.sh goflow2
-#   ./health-check/logs.sh kafka
-#   ./health-check/logs.sh postgres
-#   ./health-check/logs.sh topic [topic-name] [kafka-consumer-options]
+#   ./logs.sh all
+#   ./logs.sh consumer
+#   ./logs.sh goflow2
+#   ./logs.sh kafka
+#   ./logs.sh kafka-controller
+#   ./logs.sh postgres
+#   ./logs.sh postgres-exporter
+#   ./logs.sh keda
+#   ./logs.sh topic [topic-name] [kafka-consumer-options]
+#   ./logs.sh dlq [kafka-consumer-options]
 #
 # Options:
 #   --tail <number>   Number of recent log lines (default: 500)
@@ -20,9 +24,9 @@
 #   --help            Display usage information
 #
 # Kafka topic examples:
-#   ./health-check/logs.sh topic
-#   ./health-check/logs.sh topic ipfix-bng-1 --from-beginning
-#   ./health-check/logs.sh topic ipfix-bng-1 --max-messages 100
+#   ./logs.sh topic
+#   ./logs.sh topic ipfix-bng-1 --from-beginning
+#   ./logs.sh topic ipfix-bng-1 --max-messages 100
 # ==============================================================================
 
 set -uo pipefail
@@ -35,9 +39,14 @@ NAMESPACE="${IPFIX_NAMESPACE:-nok-ipfix}"
 KUBECTL="${KUBECTL:-kubectl}"
 
 CONSUMER_DEPLOYMENT="${IPFIX_CONSUMER_DEPLOYMENT:-ipfix-consumer}"
-KAFKA_STATEFULSET="${IPFIX_KAFKA_STATEFULSET:-kafka}"
+KAFKA_CONTROLLER_STATEFULSET="${IPFIX_KAFKA_CONTROLLER_STATEFULSET:-kafka-controller}"
+KAFKA_BROKER_STATEFULSET="${IPFIX_KAFKA_BROKER_STATEFULSET:-kafka-broker}"
 KAFKA_BROKER="${IPFIX_KAFKA_BROKER:-kafka.nok-ipfix.svc.cluster.local:9092}"
 POSTGRES_STATEFULSET="${IPFIX_POSTGRES_STATEFULSET:-ipfix-postgres}"
+POSTGRES_EXPORTER_DEPLOYMENT="${IPFIX_POSTGRES_EXPORTER_DEPLOYMENT:-postgres-exporter}"
+DLQ_TOPIC="${IPFIX_KAFKA_DLQ_TOPIC:-ipfix-dlq}"
+KEDA_NAMESPACE="${IPFIX_KEDA_NAMESPACE:-keda}"
+KEDA_OPERATOR_DEPLOYMENT="${IPFIX_KEDA_OPERATOR_DEPLOYMENT:-keda-operator}"
 
 # Every generated GoFlow2 Deployment has this label.
 # Selecting the label key without a value discovers all cluster instances.
@@ -69,7 +78,14 @@ Components:
   consumer    Kafka-to-PostgreSQL consumer
   goflow2     All GoFlow2 collectors
   kafka       Kafka broker
+  kafka-controller
+              Kafka KRaft controllers
   postgres    PostgreSQL database
+  postgres-exporter
+              PostgreSQL metrics exporter
+  keda        KEDA operator
+  topic       Consume records from a Kafka topic
+  dlq         Consume records from ipfix-dlq
 
 Options:
   --tail N    Number of recent log lines (default: 500)
@@ -85,14 +101,22 @@ Examples:
   $0 goflow2 --follow
   $0 consumer --previous
   $0 kafka --follow
+  $0 kafka-controller --tail 200
+  $0 topic ipfix-bng-1 --from-beginning --max-messages 10
+  $0 dlq --from-beginning --max-messages 10
+  $0 keda --follow
 
 Environment:
   IPFIX_NAMESPACE               Kubernetes namespace (default: nok-ipfix)
   KUBECTL                       kubectl executable (default: kubectl)
   IPFIX_CONSUMER_DEPLOYMENT     Consumer Deployment name
-  IPFIX_KAFKA_STATEFULSET       Kafka StatefulSet name
+  IPFIX_KAFKA_CONTROLLER_STATEFULSET Kafka controller StatefulSet name
+  IPFIX_KAFKA_BROKER_STATEFULSET Kafka broker StatefulSet name
   IPFIX_POSTGRES_STATEFULSET    PostgreSQL StatefulSet name
+  IPFIX_POSTGRES_EXPORTER_DEPLOYMENT PostgreSQL exporter Deployment name
   IPFIX_GOFLOW_LABEL_SELECTOR   GoFlow2 Deployment label selector
+  IPFIX_KEDA_NAMESPACE          KEDA namespace (default: keda)
+  IPFIX_KEDA_OPERATOR_DEPLOYMENT KEDA operator Deployment name
 
 ============================================================
 
@@ -103,9 +127,10 @@ EOF
 # Argument Parsing
 # ------------------------------------------------------------------------------
 
-if [[ $# -eq 0 ]]; then
+if [[ $# -eq 0 || "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     usage
-    exit 1
+    [[ $# -eq 0 ]] && exit 1
+    exit 0
 fi
 
 COMPONENT="$1"
@@ -124,6 +149,9 @@ if [[ "$COMPONENT" == "topic" ]]; then
     # All remaining arguments are passed directly
     # to kafka-console-consumer.sh.
     TOPIC_ARGS=("$TOPIC_NAME" "$@")
+    set --
+elif [[ "$COMPONENT" == "dlq" ]]; then
+    TOPIC_ARGS=("$DLQ_TOPIC" "$@")
     set --
 fi
 
@@ -166,7 +194,7 @@ done
 # ------------------------------------------------------------------------------
 
 case "$COMPONENT" in
-    all|consumer|goflow2|kafka|postgres|topic)
+    all|consumer|goflow2|kafka|kafka-controller|postgres|postgres-exporter|keda|topic|dlq)
         ;;
     *)
         echo "[ERROR] Invalid component: $COMPONENT"
@@ -190,6 +218,12 @@ if ! "$KUBECTL" get namespace "$NAMESPACE" >/dev/null 2>&1; then
     exit 1
 fi
 
+if [[ "$COMPONENT" == "keda" ]] &&
+    ! "$KUBECTL" get namespace "$KEDA_NAMESPACE" >/dev/null 2>&1; then
+    echo "[ERROR] Kubernetes namespace not found: $KEDA_NAMESPACE"
+    exit 1
+fi
+
 # ------------------------------------------------------------------------------
 # GoFlow2 Deployment Discovery
 # ------------------------------------------------------------------------------
@@ -208,19 +242,20 @@ get_goflow2_deployments() {
 show_logs() {
     local resource="$1"
     local description="$2"
+    local log_namespace="${3:-$NAMESPACE}"
 
     echo ""
     echo "============================================================"
     echo " $description"
     echo " Resource: $resource"
-    echo " Namespace: $NAMESPACE"
+    echo " Namespace: $log_namespace"
     echo " Tail: $TAIL"
     echo "============================================================"
 
     local args=(
         logs
         "$resource"
-        -n "$NAMESPACE"
+        -n "$log_namespace"
         "--tail=$TAIL"
         --all-containers=true
         --prefix=true
@@ -300,8 +335,14 @@ show_goflow2() {
 
 show_kafka() {
     show_logs \
-        "statefulset/$KAFKA_STATEFULSET" \
+        "statefulset/$KAFKA_BROKER_STATEFULSET" \
         "KAFKA BROKER"
+}
+
+show_kafka_controller() {
+    show_logs \
+        "statefulset/$KAFKA_CONTROLLER_STATEFULSET" \
+        "KAFKA KRAFT CONTROLLERS"
 }
 
 show_kafka_topic() {
@@ -327,7 +368,8 @@ show_kafka_topic() {
 
     "$KUBECTL" exec -i \
         -n "$NAMESPACE" \
-        "statefulset/$KAFKA_STATEFULSET" \
+        "statefulset/$KAFKA_BROKER_STATEFULSET" \
+        -c kafka-broker \
         -- /opt/kafka/bin/kafka-console-consumer.sh \
         --bootstrap-server "$KAFKA_BROKER" \
         --topic "$topic" \
@@ -339,6 +381,19 @@ show_postgres() {
     show_logs \
         "statefulset/$POSTGRES_STATEFULSET" \
         "POSTGRESQL DATABASE"
+}
+
+show_postgres_exporter() {
+    show_logs \
+        "deployment/$POSTGRES_EXPORTER_DEPLOYMENT" \
+        "POSTGRESQL EXPORTER"
+}
+
+show_keda() {
+    show_logs \
+        "deployment/$KEDA_OPERATOR_DEPLOYMENT" \
+        "KEDA OPERATOR" \
+        "$KEDA_NAMESPACE"
 }
 
 # ------------------------------------------------------------------------------
@@ -417,8 +472,10 @@ follow_resources() {
 follow_all() {
     local resources=(
         "deployment/$CONSUMER_DEPLOYMENT"
-        "statefulset/$KAFKA_STATEFULSET"
+        "statefulset/$KAFKA_CONTROLLER_STATEFULSET"
+        "statefulset/$KAFKA_BROKER_STATEFULSET"
         "statefulset/$POSTGRES_STATEFULSET"
+        "deployment/$POSTGRES_EXPORTER_DEPLOYMENT"
     )
 
     local goflow_deployments
@@ -447,6 +504,8 @@ echo " Component: $COMPONENT"
 echo " Namespace: $NAMESPACE"
 echo "============================================================"
 
+RESULT=0
+
 if [[ "$COMPONENT" == "all" && "$FOLLOW" == true ]]; then
     follow_all
     exit $?
@@ -455,30 +514,44 @@ fi
 case "$COMPONENT" in
 
     all)
-        show_consumer || true
-        show_goflow2 || true
-        show_kafka || true
-        show_postgres || true
+        show_consumer || RESULT=1
+        show_goflow2 || RESULT=1
+        show_kafka_controller || RESULT=1
+        show_kafka || RESULT=1
+        show_postgres || RESULT=1
+        show_postgres_exporter || RESULT=1
         ;;
 
     consumer)
-        show_consumer
+        show_consumer || RESULT=1
         ;;
 
     goflow2)
-        show_goflow2
+        show_goflow2 || RESULT=1
         ;;
 
     kafka)
-        show_kafka
+        show_kafka || RESULT=1
+        ;;
+
+    kafka-controller)
+        show_kafka_controller || RESULT=1
         ;;
 
     postgres)
-        show_postgres
+        show_postgres || RESULT=1
+        ;;
+
+    postgres-exporter)
+        show_postgres_exporter || RESULT=1
+        ;;
+
+    keda)
+        show_keda || RESULT=1
         ;;
     
-    topic)
-        show_kafka_topic "${TOPIC_ARGS[@]}"
+    topic|dlq)
+        show_kafka_topic "${TOPIC_ARGS[@]}" || RESULT=1
         ;;
 
 esac
@@ -487,3 +560,5 @@ echo ""
 echo "============================================================"
 echo " IPFIX: Log retrieval completed"
 echo "============================================================"
+
+exit "$RESULT"

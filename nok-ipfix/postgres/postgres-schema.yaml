@@ -1,3 +1,4 @@
+
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -40,11 +41,17 @@ spec:
                   name: ipfix-postgres-secret
                   key: POSTGRES_PASSWORD
 
+            - name: POSTGRES_EXPORTER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-exporter-credentials
+                  key: password
+
           command:
             - /bin/bash
             - -c
             - |
-              set -e
+              set -euo pipefail
 
               echo "Waiting for PostgreSQL..."
 
@@ -57,6 +64,34 @@ spec:
               done
 
               echo "PostgreSQL is ready."
+
+              echo "Creating PostgreSQL monitoring role..."
+
+              psql -v ON_ERROR_STOP=1 \
+                   -v exporter_password="$POSTGRES_EXPORTER_PASSWORD" <<'SQL'
+
+              SELECT format(
+                  'CREATE ROLE postgres_exporter LOGIN PASSWORD %L',
+                  :'exporter_password'
+              )
+              WHERE NOT EXISTS (
+                  SELECT 1
+                  FROM pg_roles
+                  WHERE rolname = 'postgres_exporter'
+              )
+              \gexec
+
+              ALTER ROLE postgres_exporter
+                  WITH LOGIN PASSWORD :'exporter_password';
+
+              GRANT pg_monitor TO postgres_exporter;
+
+              GRANT CONNECT ON DATABASE ipfix TO postgres_exporter;
+
+              SQL
+
+              echo "Monitoring role initialized."
+
               echo "Initializing generic IPFIX schema..."
 
               psql -v ON_ERROR_STOP=1 <<'SQL'
@@ -126,3 +161,4 @@ spec:
               SQL
 
               echo "Generic IPFIX schema initialized successfully."
+              echo "PostgreSQL monitoring role initialized successfully."

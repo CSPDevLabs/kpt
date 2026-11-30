@@ -7,14 +7,15 @@
 # This script does NOT generate traffic or verify end-to-end record delivery.
 #
 # Usage:
-#   ./health-check/healthcheck.sh
+#   ./healthcheck.sh
 #
 # Environment:
 #   IPFIX_NAMESPACE                 Kubernetes namespace (default: nok-ipfix)
 #   KUBECTL                         kubectl executable (default: kubectl)
 #   IPFIX_CONFIG_FILE               Cluster configuration file
 #   IPFIX_CONSUMER_DEPLOYMENT       Consumer Deployment name
-#   IPFIX_KAFKA_STATEFULSET         Kafka StatefulSet name
+#   IPFIX_KAFKA_CONTROLLER_STATEFULSET Kafka controller StatefulSet name
+#   IPFIX_KAFKA_BROKER_STATEFULSET  Kafka broker StatefulSet name
 #   IPFIX_POSTGRES_STATEFULSET      PostgreSQL StatefulSet name
 #   IPFIX_SCHEMA_TABLE              PostgreSQL table to verify
 #   IPFIX_KAFKA_BROKER              Kafka bootstrap server
@@ -22,6 +23,8 @@
 #   IPFIX_KAFKA_SERVICE             Kafka Service name
 #   IPFIX_POSTGRES_SERVICE          PostgreSQL client Service name
 #   IPFIX_POSTGRES_HEADLESS_SERVICE PostgreSQL headless Service name
+#   IPFIX_KEDA_SCALED_OBJECT        KEDA ScaledObject name
+#   IPFIX_KEDA_NAMESPACE            KEDA namespace (default: keda)
 #
 # Exit status:
 #   0  All critical checks passed
@@ -43,8 +46,14 @@ KUBECTL="${KUBECTL:-kubectl}"
 CONFIG_FILE="${IPFIX_CONFIG_FILE:-$IPFIX_DIR/clusters.conf}"
 
 CONSUMER_DEPLOYMENT="${IPFIX_CONSUMER_DEPLOYMENT:-ipfix-consumer}"
-KAFKA_STATEFULSET="${IPFIX_KAFKA_STATEFULSET:-kafka}"
+KAFKA_CONTROLLER_STATEFULSET="${IPFIX_KAFKA_CONTROLLER_STATEFULSET:-kafka-controller}"
+KAFKA_BROKER_STATEFULSET="${IPFIX_KAFKA_BROKER_STATEFULSET:-kafka-broker}"
 POSTGRES_STATEFULSET="${IPFIX_POSTGRES_STATEFULSET:-ipfix-postgres}"
+KEDA_SCALED_OBJECT="${IPFIX_KEDA_SCALED_OBJECT:-ipfix-consumer-scaler}"
+KEDA_NAMESPACE="${IPFIX_KEDA_NAMESPACE:-keda}"
+KEDA_OPERATOR_DEPLOYMENT="${IPFIX_KEDA_OPERATOR_DEPLOYMENT:-keda-operator}"
+KEDA_METRICS_DEPLOYMENT="${IPFIX_KEDA_METRICS_DEPLOYMENT:-keda-metrics-apiserver}"
+KEDA_ADMISSION_DEPLOYMENT="${IPFIX_KEDA_ADMISSION_DEPLOYMENT:-keda-admission}"
 
 KAFKA_SERVICE="${IPFIX_KAFKA_SERVICE:-kafka}"
 POSTGRES_SERVICE="${IPFIX_POSTGRES_SERVICE:-ipfix-postgres}"
@@ -90,18 +99,20 @@ info() {
 resource_exists() {
     local resource="$1"
     local name="$2"
+    local namespace="${3:-$NAMESPACE}"
 
     "$KUBECTL" get "$resource" "$name" \
-        -n "$NAMESPACE" >/dev/null 2>&1
+        -n "$namespace" >/dev/null 2>&1
 }
 
 check_rollout() {
     local resource="$1"
     local name="$2"
     local description="$3"
+    local namespace="${4:-$NAMESPACE}"
 
     if "$KUBECTL" rollout status "$resource/$name" \
-        -n "$NAMESPACE" \
+        -n "$namespace" \
         --timeout="$KAFKA_READY_TIMEOUT" >/dev/null 2>&1; then
         pass "$description is ready"
         return 0
@@ -121,7 +132,11 @@ check_service() {
     local service_type
     local cluster_ip
     local ports
-    local endpoints
+    local endpoint_records
+    local endpoint_record
+    local endpoint_ready
+    local endpoint_address
+    local ready_endpoints=()
 
     info "Checking Service: $name"
 
@@ -199,21 +214,28 @@ check_service() {
             ;;
     esac
 
-    endpoints="$("$KUBECTL" get endpointslices \
+    endpoint_records="$("$KUBECTL" get endpointslices \
         -n "$NAMESPACE" \
         -l "kubernetes.io/service-name=$name" \
-        -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)].addresses[*]}{.}{" "}{end}' \
+        -o jsonpath='{range .items[*].endpoints[*]}{.conditions.ready}{"="}{.addresses[0]}{" "}{end}' \
         2>/dev/null)" || {
         fail "Could not inspect EndpointSlices for Service: $name"
         return 1
     }
 
-    if [[ -z "$endpoints" ]]; then
+    for endpoint_record in $endpoint_records; do
+        IFS='=' read -r endpoint_ready endpoint_address <<<"$endpoint_record"
+        if [[ "$endpoint_ready" == "true" && -n "$endpoint_address" ]]; then
+            ready_endpoints+=("$endpoint_address")
+        fi
+    done
+
+    if ((${#ready_endpoints[@]} == 0)); then
         fail "Service $name has no ready endpoints"
         return 1
     fi
 
-    pass "Service $name has ready endpoint(s): $endpoints"
+    pass "Service $name has ready endpoint(s): ${ready_endpoints[*]}"
     return 0
 }
 
@@ -299,7 +321,15 @@ check_kafka() {
 
     info "Checking Kafka"
 
-    if check_rollout statefulset "$KAFKA_STATEFULSET" "Kafka StatefulSet"; then
+    check_rollout \
+        statefulset \
+        "$KAFKA_CONTROLLER_STATEFULSET" \
+        "Kafka controller StatefulSet" || failed=1
+
+    if check_rollout \
+        statefulset \
+        "$KAFKA_BROKER_STATEFULSET" \
+        "Kafka broker StatefulSet"; then
         kafka_ready=1
     else
         failed=1
@@ -309,7 +339,8 @@ check_kafka() {
 
     if (( kafka_ready )); then
         if ! topics="$("$KUBECTL" exec -n "$NAMESPACE" \
-            "statefulset/$KAFKA_STATEFULSET" -- \
+            "statefulset/$KAFKA_BROKER_STATEFULSET" \
+            -c kafka-broker -- \
             /opt/kafka/bin/kafka-topics.sh \
             --bootstrap-server "$KAFKA_BROKER" \
             --list 2>/dev/null)"; then
@@ -332,7 +363,7 @@ check_kafka() {
             done
         fi
     else
-        warn "Skipping Kafka broker/topic checks because the Kafka StatefulSet is not ready"
+        warn "Skipping Kafka broker/topic checks because the broker StatefulSet is not ready"
     fi
 
     return "$((missing || failed))"
@@ -360,7 +391,8 @@ check_postgres() {
 
     if (( postgres_ready )); then
         if ! query_result="$("$KUBECTL" exec -n "$NAMESPACE" \
-            "statefulset/$POSTGRES_STATEFULSET" -- \
+            "statefulset/$POSTGRES_STATEFULSET" \
+            -c postgres -- \
             sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT 1"' \
             2>/dev/null)"; then
             fail "PostgreSQL database connection/query failed"
@@ -373,7 +405,8 @@ check_postgres() {
         fi
 
         if ! query_result="$("$KUBECTL" exec -n "$NAMESPACE" \
-            "statefulset/$POSTGRES_STATEFULSET" -- \
+            "statefulset/$POSTGRES_STATEFULSET" \
+            -c postgres -- \
             sh -c "psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -tAc \"SELECT to_regclass('public.$SCHEMA_TABLE')\"" \
             2>/dev/null)"; then
             fail "Could not verify PostgreSQL table: $SCHEMA_TABLE"
@@ -461,6 +494,87 @@ check_consumer() {
 }
 
 # ------------------------------------------------------------------------------
+# KEDA
+# ------------------------------------------------------------------------------
+
+check_keda() {
+    local ready
+    local target
+    local hpa_name
+    local failed=0
+
+    info "Checking KEDA consumer autoscaling"
+
+    if ! "$KUBECTL" get namespace "$KEDA_NAMESPACE" >/dev/null 2>&1; then
+        fail "KEDA namespace is missing: $KEDA_NAMESPACE"
+        return 1
+    fi
+    pass "KEDA namespace exists: $KEDA_NAMESPACE"
+
+    check_rollout \
+        deployment \
+        "$KEDA_OPERATOR_DEPLOYMENT" \
+        "KEDA operator Deployment" \
+        "$KEDA_NAMESPACE" || failed=1
+    check_rollout \
+        deployment \
+        "$KEDA_METRICS_DEPLOYMENT" \
+        "KEDA metrics API server Deployment" \
+        "$KEDA_NAMESPACE" || failed=1
+    check_rollout \
+        deployment \
+        "$KEDA_ADMISSION_DEPLOYMENT" \
+        "KEDA admission webhook Deployment" \
+        "$KEDA_NAMESPACE" || failed=1
+
+    if ! "$KUBECTL" get crd scaledobjects.keda.sh >/dev/null 2>&1; then
+        fail "KEDA ScaledObject CRD is missing"
+        return 1
+    fi
+    pass "KEDA ScaledObject CRD exists"
+
+    if ! resource_exists scaledobject "$KEDA_SCALED_OBJECT"; then
+        fail "KEDA ScaledObject is missing: $KEDA_SCALED_OBJECT"
+        return 1
+    fi
+    pass "KEDA ScaledObject exists: $KEDA_SCALED_OBJECT"
+
+    target="$("$KUBECTL" get scaledobject "$KEDA_SCALED_OBJECT" \
+        -n "$NAMESPACE" \
+        -o jsonpath='{.spec.scaleTargetRef.name}' 2>/dev/null)"
+    if [[ "$target" == "$CONSUMER_DEPLOYMENT" ]]; then
+        pass "KEDA ScaledObject targets $CONSUMER_DEPLOYMENT"
+    else
+        fail "KEDA ScaledObject target is '${target:-missing}', expected '$CONSUMER_DEPLOYMENT'"
+        failed=1
+    fi
+
+    ready="$("$KUBECTL" get scaledobject "$KEDA_SCALED_OBJECT" \
+        -n "$NAMESPACE" \
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' \
+        2>/dev/null)"
+    if [[ "$ready" == "True" ]]; then
+        pass "KEDA ScaledObject reports Ready=True"
+    else
+        fail "KEDA ScaledObject is not ready (Ready=${ready:-missing})"
+        failed=1
+    fi
+
+    hpa_name="$("$KUBECTL" get scaledobject "$KEDA_SCALED_OBJECT" \
+        -n "$NAMESPACE" \
+        -o jsonpath='{.status.hpaName}' 2>/dev/null)"
+    if [[ -n "$hpa_name" ]] &&
+        resource_exists horizontalpodautoscaler "$hpa_name"; then
+        pass "KEDA-managed HPA exists: $hpa_name"
+    else
+        fail "KEDA-managed HPA is missing: ${hpa_name:-unknown}"
+        failed=1
+    fi
+
+    return "$failed"
+}
+
+# ------------------------------------------------------------------------------
 # Main
 # ------------------------------------------------------------------------------
 
@@ -483,6 +597,7 @@ else
             check_postgres || true
             check_goflow2 || true
             check_consumer || true
+            check_keda || true
         fi
     fi
 fi

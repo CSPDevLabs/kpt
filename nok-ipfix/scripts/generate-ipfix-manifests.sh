@@ -17,6 +17,7 @@
 # Generated resources:
 #   Kafka topic:       ipfix-${cluster_id}
 #   GoFlow2:           goflow-${cluster_id}
+#   GoFlow2 metrics:   goflow-${cluster_id}-metrics
 #   Kafka Job:         kafka-create-topic-ipfix-${cluster_id}
 #
 # ==============================================================================
@@ -220,6 +221,7 @@ main() {
 
     validate_template "${GOFLOW_TEMPLATE_DIR}/deployment.yaml.tmpl"
     validate_template "${GOFLOW_TEMPLATE_DIR}/service.yaml.tmpl"
+    validate_template "${GOFLOW_TEMPLATE_DIR}/goflow-cluster-metrics-service.tmpl"
     validate_template "${KAFKA_TEMPLATE_DIR}/topic-job.yaml.tmpl"
 
     mkdir -p "$GOFLOW_OUTPUT_DIR" "$KAFKA_OUTPUT_DIR"
@@ -327,6 +329,7 @@ main() {
     local goflow_name
     local deployment_file
     local service_file
+    local metrics_service_file
     local topic_file
     local i
 
@@ -341,6 +344,7 @@ main() {
 
         deployment_file="${GOFLOW_OUTPUT_DIR}/deployment-${cluster_id}.yaml"
         service_file="${GOFLOW_OUTPUT_DIR}/service-${cluster_id}.yaml"
+        metrics_service_file="${GOFLOW_OUTPUT_DIR}/goflow-${cluster_id}-metrics-service.yaml"
         topic_file="${KAFKA_OUTPUT_DIR}/topic-${topic}.yaml"
 
         log "Processing manifests for cluster: ${cluster_id}"
@@ -354,6 +358,12 @@ main() {
         generate_if_missing \
             "${GOFLOW_TEMPLATE_DIR}/service.yaml.tmpl" \
             "$service_file" \
+            "$cluster_id" "$topic" "$goflow_name" "$load_balancer_ip" \
+            "$kafka_partitions"
+
+        generate_if_missing \
+            "${GOFLOW_TEMPLATE_DIR}/goflow-cluster-metrics-service.tmpl" \
+            "$metrics_service_file" \
             "$cluster_id" "$topic" "$goflow_name" "$load_balancer_ip" \
             "$kafka_partitions"
 
@@ -377,6 +387,7 @@ main() {
     for file in \
         "$GOFLOW_OUTPUT_DIR"/deployment-*.yaml \
         "$GOFLOW_OUTPUT_DIR"/service-*.yaml \
+        "$GOFLOW_OUTPUT_DIR"/metrics-service-*.yaml \
         "$KAFKA_OUTPUT_DIR"/topic-ipfix-*.yaml; do
 
         [[ -f "$file" ]] || continue
@@ -401,6 +412,10 @@ main() {
                 cluster="${filename#service-}"
                 cluster="${cluster%.yaml}"
                 ;;
+            metrics-service-*.yaml)
+                cluster="${filename#metrics-service-}"
+                cluster="${cluster%.yaml}"
+                ;;
             topic-ipfix-*.yaml)
                 cluster="${filename#topic-ipfix-}"
                 cluster="${cluster%.yaml}"
@@ -423,6 +438,7 @@ main() {
     echo " Clusters             : ${cluster_count}"
     echo " GoFlow2 Deployments  : ${cluster_count}"
     echo " GoFlow2 Services     : ${cluster_count}"
+    echo " GoFlow2 Metrics Svc  : ${cluster_count}"
     echo " Kafka Topic Jobs     : ${cluster_count}"
     echo " Kafka Replication    : ${KAFKA_REPLICATION_FACTOR}"
     echo "============================================================"

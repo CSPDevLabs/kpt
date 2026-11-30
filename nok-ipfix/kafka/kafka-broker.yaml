@@ -18,6 +18,9 @@ kind: Service
 metadata:
   name: kafka
   namespace: nok-ipfix
+  annotations:
+    netopskube.io/bbm: "true"
+    netopskube.io/prober: tcp
 spec:
   type: ClusterIP
   selector:
