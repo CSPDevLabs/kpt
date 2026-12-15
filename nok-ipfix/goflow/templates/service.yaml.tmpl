@@ -17,6 +17,6 @@ spec:
     app: ${APP_LABEL}
   ports:
     - name: ipfix
-      port: 4739
-      targetPort: 4739
+      port: ${IPFIX_PORT}
+      targetPort: ${IPFIX_PORT}
       protocol: UDP

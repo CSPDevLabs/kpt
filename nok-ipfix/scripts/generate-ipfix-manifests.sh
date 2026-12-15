@@ -12,7 +12,7 @@
 # - Never automatically deletes existing manifests.
 #
 # Configuration (clusters.conf):
-#   cluster_id|load_balancer_ip|kafka_partitions
+#   cluster_id|load_balancer_ip|kafka_partitions|ipfix_port
 #
 # Generated resources:
 #   Kafka topic:       ipfix-${cluster_id}
@@ -137,6 +137,15 @@ validate_positive_integer() {
     (( 10#$normalized > 0 && 10#$normalized <= 2147483647 ))
 }
 
+validate_ipfix_port() {
+    local value="$1"
+
+    # Require a decimal port without leading zeros so YAML receives
+    # an unambiguous integer value.
+    [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+    (( value >= 1 && value <= 65535 ))
+}
+
 validate_template() {
     [[ -f "$1" && -r "$1" ]] || die "Template missing or unreadable: $1"
 }
@@ -153,6 +162,7 @@ render_template() {
     local goflow_name="$5"
     local load_balancer_ip="$6"
     local kafka_partitions="$7"
+    local ipfix_port="$8"
 
     local content
 
@@ -163,6 +173,7 @@ render_template() {
     content="${content//\$\{GOFLOW_NAME\}/$goflow_name}"
     content="${content//\$\{APP_LABEL\}/$goflow_name}"
     content="${content//\$\{LOAD_BALANCER_IP\}/$load_balancer_ip}"
+    content="${content//\$\{IPFIX_PORT\}/$ipfix_port}"
 
     content="${content//\$\{NAMESPACE\}/$NAMESPACE}"
     content="${content//\$\{KAFKA_BROKER\}/$KAFKA_BROKER}"
@@ -191,6 +202,7 @@ generate_if_missing() {
     local goflow_name="$5"
     local load_balancer_ip="$6"
     local kafka_partitions="$7"
+    local ipfix_port="$8"
 
     if [[ -f "$output_file" ]]; then
         log "Manifest already exists. Skipping without modification: $(basename "$output_file")"
@@ -204,7 +216,8 @@ generate_if_missing() {
         "$topic" \
         "$goflow_name" \
         "$load_balancer_ip" \
-        "$kafka_partitions"
+        "$kafka_partitions" \
+        "$ipfix_port"
 
     success "Generated manifest: $(basename "$output_file")"
 }
@@ -229,11 +242,13 @@ main() {
     local -a cluster_ids=()
     local -a load_balancer_ips=()
     local -a kafka_partitions_list=()
+    local -a ipfix_ports=()
 
     local line
     local cluster_id
     local load_balancer_ip
     local kafka_partitions
+    local ipfix_port
     local line_number=0
     local cluster_count=0
     local pipe_count
@@ -258,16 +273,17 @@ main() {
         line="${line#"${line%%[![:space:]]*}"}"
         [[ "$line" == \#* ]] && continue
 
-        # Require exactly three fields (two separators).
+        # Require exactly four fields (three separators).
         pipe_count="${line//[^|]/}"
 
-        [[ ${#pipe_count} -eq 2 ]] ||
-            die "Invalid configuration at line ${line_number}: expected cluster_id|load_balancer_ip|kafka_partitions"
+        [[ ${#pipe_count} -eq 3 ]] ||
+            die "Invalid configuration at line ${line_number}: expected cluster_id|load_balancer_ip|kafka_partitions|ipfix_port"
 
         IFS='|' read -r \
             cluster_id \
             load_balancer_ip \
-            kafka_partitions <<< "$line"
+            kafka_partitions \
+            ipfix_port <<< "$line"
 
         # Trim whitespace from each field.
         cluster_id="${cluster_id#"${cluster_id%%[![:space:]]*}"}"
@@ -279,6 +295,9 @@ main() {
         kafka_partitions="${kafka_partitions#"${kafka_partitions%%[![:space:]]*}"}"
         kafka_partitions="${kafka_partitions%"${kafka_partitions##*[![:space:]]}"}"
 
+        ipfix_port="${ipfix_port#"${ipfix_port%%[![:space:]]*}"}"
+        ipfix_port="${ipfix_port%"${ipfix_port##*[![:space:]]}"}"
+
         [[ -n "$cluster_id" ]] ||
             die "Missing cluster_id at line ${line_number}"
 
@@ -288,6 +307,9 @@ main() {
         [[ -n "$kafka_partitions" ]] ||
             die "Missing Kafka partitions at line ${line_number}"
 
+        [[ -n "$ipfix_port" ]] ||
+            die "Missing IPFIX port at line ${line_number}"
+
         validate_cluster_id "$cluster_id" ||
             die "Invalid cluster_id '${cluster_id}' at line ${line_number}"
 
@@ -296,6 +318,9 @@ main() {
 
         validate_positive_integer "$kafka_partitions" ||
             die "Invalid Kafka partitions '${kafka_partitions}' at line ${line_number}"
+
+        validate_ipfix_port "$ipfix_port" ||
+            die "Invalid IPFIX port '${ipfix_port}' at line ${line_number}: expected a decimal port from 1 to 65535 without leading zeros"
 
         [[ -z "${seen_clusters[$cluster_id]+x}" ]] ||
             die "Duplicate cluster_id: ${cluster_id}"
@@ -309,6 +334,7 @@ main() {
         cluster_ids+=("$cluster_id")
         load_balancer_ips+=("$load_balancer_ip")
         kafka_partitions_list+=("$kafka_partitions")
+        ipfix_ports+=("$ipfix_port")
 
         cluster_count=$((cluster_count + 1))
 
@@ -338,6 +364,7 @@ main() {
         cluster_id="${cluster_ids[$i]}"
         load_balancer_ip="${load_balancer_ips[$i]}"
         kafka_partitions="${kafka_partitions_list[$i]}"
+        ipfix_port="${ipfix_ports[$i]}"
 
         topic="ipfix-${cluster_id}"
         goflow_name="goflow-${cluster_id}"
@@ -353,25 +380,25 @@ main() {
             "${GOFLOW_TEMPLATE_DIR}/deployment.yaml.tmpl" \
             "$deployment_file" \
             "$cluster_id" "$topic" "$goflow_name" "$load_balancer_ip" \
-            "$kafka_partitions"
+            "$kafka_partitions" "$ipfix_port"
 
         generate_if_missing \
             "${GOFLOW_TEMPLATE_DIR}/service.yaml.tmpl" \
             "$service_file" \
             "$cluster_id" "$topic" "$goflow_name" "$load_balancer_ip" \
-            "$kafka_partitions"
+            "$kafka_partitions" "$ipfix_port"
 
         generate_if_missing \
             "${GOFLOW_TEMPLATE_DIR}/goflow-cluster-metrics-service.tmpl" \
             "$metrics_service_file" \
             "$cluster_id" "$topic" "$goflow_name" "$load_balancer_ip" \
-            "$kafka_partitions"
+            "$kafka_partitions" "$ipfix_port"
 
         generate_if_missing \
             "${KAFKA_TEMPLATE_DIR}/topic-job.yaml.tmpl" \
             "$topic_file" \
             "$cluster_id" "$topic" "$goflow_name" "$load_balancer_ip" \
-            "$kafka_partitions"
+            "$kafka_partitions" "$ipfix_port"
 
     done
 
