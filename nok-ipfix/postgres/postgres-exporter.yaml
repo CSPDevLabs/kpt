@@ -1,0 +1,37 @@
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-exporter
+  namespace: nok-ipfix
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-exporter
+  template:
+    metadata:
+      labels:
+        app: postgres-exporter
+    spec:
+      containers:
+        - name: postgres-exporter
+          image: prometheuscommunity/postgres-exporter:v0.21.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=
+            - --datasource.uri=ipfix-postgres.nok-ipfix.svc.cluster.local:5432/ipfix?sslmode=disable
+            - --datasource.user-file=/etc/postgres-exporter/username
+            - --datasource.pass-file=/etc/postgres-exporter/password
+          ports:
+            - name: metrics
+              containerPort: 9187
+              protocol: TCP
+          volumeMounts:
+            - name: postgres-exporter-credentials
+              mountPath: /etc/postgres-exporter
+              readOnly: true
+      volumes:
+        - name: postgres-exporter-credentials
+          secret:
+            secretName: postgres-exporter-credentials

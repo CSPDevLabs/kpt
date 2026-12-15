@@ -1,0 +1,26 @@
+
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: goflow-metrics
+  namespace: nok-bbm
+  labels:
+    app: bbm-prometheus
+spec:
+  namespaceSelector:
+    matchNames:
+      - nok-ipfix
+  selector:
+    matchLabels:
+      monitoring: goflow
+  endpoints:
+    - port: metrics
+      path: /metrics
+      scheme: http
+      interval: 30s
+      scrapeTimeout: 7s
+      relabelings:
+        - sourceLabels:
+            - __meta_kubernetes_service_label_ipfix_cluster
+          targetLabel: cluster_id
+

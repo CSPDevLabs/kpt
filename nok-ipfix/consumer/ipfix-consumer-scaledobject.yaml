@@ -1,0 +1,77 @@
+
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+
+metadata:
+  name: ipfix-consumer-scaler
+  namespace: nok-ipfix
+
+spec:
+  # Target Python consumer Deployment
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ipfix-consumer
+
+  # Check Kafka lag every 15 seconds
+  pollingInterval: 15
+
+  # Wait before scaling down after the last active event
+  cooldownPeriod: 300
+
+  # Keep at least one consumer running
+  minReplicaCount: 1
+
+  # Current IPFIX topic has three partitions
+  maxReplicaCount: 3
+
+  # HPA behavior
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 60
+            - type: Percent
+              value: 100
+              periodSeconds: 60
+          selectPolicy: Max
+
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 60
+          selectPolicy: Max
+
+  triggers:
+    - type: kafka
+      metadata:
+        # Existing Kafka ClusterIP Service
+        bootstrapServers: kafka.nok-ipfix.svc.cluster.local:9092
+
+        # Must exactly match Python KAFKA_GROUP_ID
+        consumerGroup: ipfix-postgres-consumer
+
+        # Intentionally omit topic.
+        # KEDA monitors all topics associated with this group.
+
+        # Illustrative initial target; tune after load testing
+        lagThreshold: "1000"
+
+        # Activate when there is pending Kafka lag
+        activationLagThreshold: "0"
+
+        # Match Python auto_offset_reset="earliest"
+        offsetResetPolicy: earliest
+
+        # Do not create idle consumers beyond partition count
+        allowIdleConsumers: "false"
+
+        # Keep at least one consumer when lag offsets are invalid
+        scaleToZeroOnInvalidOffset: "false"
+
