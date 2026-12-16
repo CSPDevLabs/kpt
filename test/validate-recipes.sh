@@ -92,6 +92,11 @@ if grep -q '"openInNewTab": true' "$menu" 2>/dev/null; then
 else
   ok "nok-base portal menu uses in-portal navigation"
 fi
+if grep -q '"id": "nok-cgnat"' "$menu" 2>/dev/null; then
+  ok "nok-base portal menu includes the NOK CG-NAT recipe"
+else
+  bad "nok-base portal menu missing the NOK CG-NAT recipe"
+fi
 
 for recipe in nok-bng nok-dia nok-cgnat; do
   ingress="$ROOT/$recipe/ingress/ingress.yaml"
